@@ -1,5 +1,5 @@
 {
-  "concept_doi": "10.5281/zenodo.24239896",
+  "concept_doi": "10.5281/zenodo.19944926",
   "contract": {
     "index_path": "lake_index.json",
     "publication_generated_exclusions": {
@@ -9,7 +9,7 @@
     "self_reference": "EXCLUDED_TO_AVOID_HASH_FIXED_POINT"
   },
   "doctrine": "v11 LOCKED 749/14/163",
-  "entries_sha256": "9771c445066de445e669012fde0feb4f1ee1672fe2505aca088b19c7bc36ea99",
+  "entries_sha256": "595756d1b734aebf8a5104f236a8488c8e329ab466d9a5f86d1943467ad51706",
   "files": [
     {
       "bytes": 18657,
@@ -17,9 +17,9 @@
       "sha256": "9ba9550ad48438d0836ddab3da480b3b69ffa0aac7b7878b5a0039e7ab429411"
     },
     {
-      "bytes": 10114,
+      "bytes": 10129,
       "path": "README.md",
-      "sha256": "0ac7f73cec9de7196da4fb4901b8809d404221336331ca28e2b32aa8eaf537ed"
+      "sha256": "bcd562608c3aa4acbf39db67a39f88ca2327f1c5a38acd2c8c7c4ffc3eaa5dba"
     },
     {
       "bytes": 1850,
@@ -94,7 +94,7 @@
     {
       "bytes": 2032,
       "path": "papers/manifest.json",
-      "sha256": "35e7131a4b825628f90987b9f298948ec37bf667644245d7219e33dc1d72ce73"
+      "sha256": "fe99c687e96784c2b5c806e8f03d591e9a1dc0990a3eaf174f5a92b01a354d57"
     },
     {
       "bytes": 1685,
@@ -1812,7 +1812,7 @@
       "sha256": "9bf9c8e2de3f92fb24225a7941b4bf3beec9529c457c57054110b3138076cc5b"
     }
   ],
-  "indexed_bytes": 2733189,
+  "indexed_bytes": 2733204,
   "indexed_file_count": 360,
   "lambda": "Conjecture 1 (open)",
   "license": "CC-BY-4.0",
