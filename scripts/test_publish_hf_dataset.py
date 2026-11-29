@@ -12,6 +12,21 @@ import pyarrow.parquet as parquet
 import publish_hf_dataset as publisher
 
 
+class CitationTests(unittest.TestCase):
+    def test_frozen_lake_catalog_keeps_thesis_and_lean_release_identities(self) -> None:
+        data = Path(publisher.__file__).resolve().parents[1] / "data"
+        catalog = json.loads((data / "papers" / "manifest.json").read_bytes())
+        self.assertEqual(catalog["umbrella_doi"], "10.5281/zenodo.20434276")
+        self.assertEqual(catalog["concept_doi"], "10.5281/zenodo.19944926")
+        self.assertEqual(publisher.METADATA["concept_doi"], catalog["concept_doi"])
+        expected = {"concept": "10.5281/zenodo.20434307", "version": "10.5281/zenodo.20434308"}
+        lean = {row["relation"]: row for row in catalog["papers"] if row["title"].startswith("lutar-lean")}
+        self.assertEqual(set(lean), set(expected))
+        for relation, doi in expected.items():
+            self.assertEqual(lean[relation]["doi"], doi)
+            self.assertEqual(lean[relation]["url"], "https://doi.org/" + doi)
+
+
 class FakeAdd:
     def __init__(self, *, path_in_repo: str, path_or_fileobj: io.BytesIO) -> None:
         self.path_in_repo = path_in_repo
