@@ -47,6 +47,37 @@ Inspect governance receipts alongside doctrine snapshots, publication records an
 
 [Explore in Command Lab](https://huggingface.co/spaces/SZLHOLDINGS/szl-command-lab) · [Build](https://github.com/szl-holdings/szl-lake) · [Evidence](https://github.com/szl-holdings/szl-lake/blob/8826fdb5fa4de4cdab64c33ec22aacf793d0f564/huggingface/README.md)
 
+## Use in AI for science
+
+Researchers comparing scientific AI workflows can use the lake's software-generated receipts to check how their pipelines handle missing observations. This supports the [Hugging Science community's](https://huggingface.co/hugging-science) focus on shared data formats and evaluation methods. Two teams can pin the same release and check whether their pipelines count the same observations before comparing rates.
+
+In this [pinned snapshot](https://huggingface.co/datasets/SZLHOLDINGS/szl-lake/blob/52ba2528f41843b8077a6bd7c1af386b49299002/khipu/EMPTY_CHAIN_MANIFEST.json), three receipt files have identical bytes and zero rows. They contribute zero observations. A rate calculated from these three files alone has a zero denominator and should be reported as unavailable. Activity outside the archive remains unknown.
+
+To reproduce the count using `huggingface_hub` and `pyarrow`:
+
+```python
+from hashlib import sha256
+import json
+from pathlib import Path
+
+from huggingface_hub import hf_hub_download
+import pyarrow.parquet as pq
+
+def fetch(path):
+    return Path(hf_hub_download(
+        "SZLHOLDINGS/szl-lake", path, repo_type="dataset",
+        revision="52ba2528f41843b8077a6bd7c1af386b49299002",
+    ))
+
+manifest = json.loads(fetch("khipu/EMPTY_CHAIN_MANIFEST.json").read_bytes())
+for item in manifest["artifacts"]:
+    file = fetch(item["path"])
+    assert sha256(file.read_bytes()).hexdigest() == item["sha256"]
+    rows = pq.ParquetFile(file).metadata.num_rows
+    assert rows == item["rows"]
+    print(item["path"], rows)
+```
+
 ## Before you use it
 
 - The default Viewer covers the homogeneous receipt Parquet files; other artifacts retain their own schemas.
