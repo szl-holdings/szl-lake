@@ -1,20 +1,9 @@
-# Copyright 2026 SZL Holdings â€” SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 SZL Holdings — SPDX-License-Identifier: Apache-2.0
 name: HF dataset contract
 
 on:
   pull_request:
-    paths:
-      - "data/**"
-      - "huggingface/README.md"
-      - "LICENSE"
-      - "scripts/publish_hf_dataset.py"
-      - "scripts/test_publish_hf_dataset.py"
-      - "scripts/test_hf_dataset_contract.py"
-      - "scripts/test_hf_workflow_contract.py"
-      - ".github/workflows/hf-dataset-contract.yml"
-      - ".github/workflows/hf-sync.yml"
-      - ".github/workflows/sync-from-hf.yml"
-      - ".github/workflows/verify-anchor-receipts.yml"
+    branches: [main, master]
   push:
     branches: [main, master]
     paths:
