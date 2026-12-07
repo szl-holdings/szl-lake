@@ -1,0 +1,60 @@
+{
+  "schema": "szl.wiring.v1",
+  "repository": "szl-holdings/szl-lake",
+  "classification": "PARTIAL",
+  "target": "WIRED",
+  "layers": {
+    "python_backend": {
+      "present": true,
+      "existing": "health marker"
+    },
+    "frontend_adapter": {
+      "present": false,
+      "reason": "data/lake service; no UI contract"
+    },
+    "evidence_boundary": {
+      "present": true
+    },
+    "ci_operations": {
+      "present": true
+    }
+  },
+  "quartet": {
+    "python": true,
+    "frontend": false,
+    "lean": false,
+    "rust": false,
+    "coq": false,
+    "rationale": "Apply only the layers the repository contract requires; do not inject native toolchains."
+  },
+  "hf_alignment": {
+    "mapping_status": "EXPLICIT_MAPPING_REQUIRED",
+    "candidate_assets": [
+      "SZLHOLDINGS/readiness-runs"
+    ],
+    "immutable_revision_required": true
+  },
+  "leader_study": [
+    {
+      "name": "Apache Arrow",
+      "source": "https://arrow.apache.org/docs/",
+      "adoption": "Study columnar data contracts."
+    },
+    {
+      "name": "OpenTelemetry",
+      "source": "https://opentelemetry.io/docs/",
+      "adoption": "Study trace-safe data lineage."
+    },
+    {
+      "name": "Great Expectations",
+      "source": "https://greatexpectations.io/",
+      "adoption": "Study dataset validation boundaries."
+    }
+  ],
+  "acceptance": [
+    "validate JSON manifest",
+    "run existing CI and health evidence",
+    "attach immutable GitHub/HF revision mapping"
+  ],
+  "rollback": "Delete manifest from branch."
+}
