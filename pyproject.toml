@@ -11,6 +11,10 @@ requires-python = ">=3.10"
 license = { text = "CC-BY-4.0" }
 authors = [{ name = "SZL Holdings" }]
 
+[project.urls]
+Repository = "https://github.com/szl-holdings/szl-lake"
+"Hugging Face" = "https://huggingface.co/SZLHOLDINGS"
+
 [project.optional-dependencies]
 serve = [
   "fastapi>=0.133.0",
