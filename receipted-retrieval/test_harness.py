@@ -1,6 +1,6 @@
 """Self-test: receipted retrieval round-trip incl. abstention case (propose-only)."""
 import json
-from harness import GovernedMemory, run_probe, verify_retrieval_receipt
+from harness import GovernedMemory, run_probe
 
 mem = GovernedMemory()
 mem.ingest("s1", "fact", "The estate hash standard is sha256.")
