@@ -310,3 +310,4 @@ jobs:
         run: |
           gh pr comment "${{ steps.find.outputs.number }}" --body "sync-pr-verify contract gate FAIL at $(date -u +%FT%TZ): one or more of the four hf-dataset-contract.yml commands did not succeed on the chore/hf-sync head (Python 3.11 scope). The 'contract' check run was published with the actual outcome. See the run log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" || true
           exit 1
+# Trigger registry re-parse 2026-12-12 (seat LAP-FA4TKV7): dispatch-422 + cron no-fire + workflow_run silent anomaly; comment-only semantic no-op.
