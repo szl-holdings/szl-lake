@@ -5,18 +5,30 @@
 # pull_request-triggered workflows on PRs opened by GITHUB_TOKEN, so the sync
 # PR (e.g. #127) reports zero checks forever. No secret is introduced: instead
 # of making the bot PR trigger CI, this gate runs the SAME blocking commands as
-# base-python-ci.yml against the sync PR head and posts the verdict into the
-# open sync PR. Keep the gate steps in sync with base-python-ci.yml (ruff E9/F
-# blocking, full ruleset informational, pytest tests/ blocking).
+# base-python-ci.yml and the SAME command set as the 'contract' job in
+# hf-dataset-contract.yml against the sync PR head and posts the verdicts into
+# the open sync PR. Keep the gate steps in sync with base-python-ci.yml and
+# hf-dataset-contract.yml (ruff E9/F blocking, full ruleset informational,
+# pytest tests/ blocking; contract: check-index, test_publish_hf_dataset,
+# test_hf_dataset_contract, test_hf_workflow_contract).
 #
-# It also publishes real, narrowly named check runs for the two blocking gate
-# steps that actually executed. A skipped gate gets no check run. This workflow
-# does not run CodeQL or the CI matrix and never emits their required contexts.
+# It publishes REAL check runs under the EXACT context names required by the
+# main rulesets, because it runs the same commands those jobs run, on the same
+# pinned head SHA:
+#   - "contract" (from the contract job below): the same four commands as the
+#     contract job in hf-dataset-contract.yml, Python 3.11, pinned sync head.
+#   - "test (3.12)" (from the verify job): the same blocking commands as the
+#     test (3.12) leg of base-python-ci.yml (same package install, ruff E9/F,
+#     pytest tests/), Python 3.12, pinned sync head.
+# Publishing a required context name for commands that did NOT execute here
+# would be manufactured green and is forbidden (estate check-run honesty
+# naming rule, decisions-3 DEC44). Honest-scope narrowly named sync-gate runs
+# are kept alongside. A skipped gate (no open sync PR) publishes nothing.
 # A check-run publication failure fails this workflow.
 #
-# Honest scope: single interpreter (3.12). The 3.11/3.12 matrix runs on
-# human/App PRs; the sync PR's diff is manifest JSON + lake_index.json only.
-# The verdict comment states this scope; it never claims matrix equivalence.
+# Honest scope: the verify job is single-interpreter (3.12) plus the contract
+# command set. The 3.11 matrix leg and CodeQL are NOT run here and are never
+# claimed. The verdict comments state this scope explicitly.
 name: sync-pr-verify
 on:
   schedule: [{ cron: "43 */6 * * *" }] # 30 min after sync-from-hf (13 */6)
@@ -135,6 +147,27 @@ jobs:
           fi
           SUMMARY="Actual outcome of the Pytest (blocking) gate on $HEAD_SHA with Python 3.12: $CONCLUSION. $MEASUREMENT Workflow run: $RUN_URL. This is a single-interpreter sync gate, not CodeQL, contract, or the CI matrix."
           gh api --method POST "repos/$GITHUB_REPOSITORY/check-runs" -f head_sha="$HEAD_SHA" -f name="$CHECK_NAME" -f status=completed -f conclusion="$CONCLUSION" -f completed_at="$COMPLETED_AT" -f details_url="$RUN_URL" -f "output[title]=$CHECK_NAME: $CONCLUSION" -f "output[summary]=$SUMMARY"
+      - name: Publish test (3.12) check run (required context; same commands as the base CI 3.12 leg)
+        if: ${{ !cancelled() && steps.find.outputs.skip != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ steps.find.outputs.sha }}
+          RUFF_OUTCOME: ${{ steps.ruff_blocking.outcome }}
+          PYTEST_OUTCOME: ${{ steps.pytest_blocking.outcome }}
+        run: |
+          set -euo pipefail
+          [ -n "$RUFF_OUTCOME" ] || RUFF_OUTCOME="did-not-run"
+          [ -n "$PYTEST_OUTCOME" ] || PYTEST_OUTCOME="did-not-run"
+          if [ "$RUFF_OUTCOME" = "success" ] && [ "$PYTEST_OUTCOME" = "success" ]; then
+            CONCLUSION=success
+          else
+            CONCLUSION=failure
+          fi
+          RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          COMPLETED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          CHECK_NAME="test (3.12)"
+          SUMMARY="Actual outcome of the same blocking commands as the test (3.12) leg of base-python-ci.yml, executed on $HEAD_SHA with Python 3.12 after the same package install: 'ruff check . --output-format github --select E9,F' => $RUFF_OUTCOME; 'pytest -q tests' => $PYTEST_OUTCOME. Published under the required context name because these exact commands executed on this head SHA. The 3.11 matrix leg and CodeQL are NOT claimed. Workflow run: $RUN_URL."
+          gh api --method POST "repos/$GITHUB_REPOSITORY/check-runs" -f head_sha="$HEAD_SHA" -f name="$CHECK_NAME" -f status=completed -f conclusion="$CONCLUSION" -f completed_at="$COMPLETED_AT" -f details_url="$RUN_URL" -f "output[title]=$CHECK_NAME: $CONCLUSION" -f "output[summary]=$SUMMARY"
       - name: Enforce blocking gate outcomes
         if: ${{ !cancelled() && steps.find.outputs.skip != 'true' }}
         env:
@@ -157,11 +190,123 @@ jobs:
           else
             PYTEST_VERDICT="tests/ was absent, so pytest was not invoked (the existing notice-only path)"
           fi
-          gh pr comment "${{ steps.find.outputs.number }}" --body "sync-pr-verify PASS at $(date -u +%FT%TZ): ruff E9/F clean, full ruleset informational; $PYTEST_VERDICT. Scope: Python 3.12 only; the sync diff is manifest JSON + lake_index.json. Real check runs 'sync-gate / ruff (E9,F)' and 'sync-gate / pytest (3.12)' were published from actual gate outcomes; no CodeQL or matrix equivalence is claimed. Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          gh pr comment "${{ steps.find.outputs.number }}" --body "sync-pr-verify PASS at $(date -u +%FT%TZ): ruff E9/F clean, full ruleset informational; $PYTEST_VERDICT. Scope: Python 3.12 gate plus the contract command set; the sync diff is manifest JSON + lake_index.json. This run published real check runs 'sync-gate / ruff (E9,F)', 'sync-gate / pytest (3.12)' and 'test (3.12)' from actually-executed commands on the pinned head; the separate contract job in this run publishes 'contract' with its own actual outcome. No CodeQL or 3.11 matrix equivalence is claimed. Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
       - name: Post FAIL verdict
         if: failure() && steps.find.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh pr comment "${{ steps.find.outputs.number }}" --body "sync-pr-verify FAIL at $(date -u +%FT%TZ): setup, a blocking gate, or required check-run publication did not complete successfully on the chore/hf-sync head (Python 3.12 scope). Skipped gates have no check run; no CodeQL or CI-matrix result is claimed. See the run log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" || true
+          gh pr comment "${{ steps.find.outputs.number }}" --body "sync-pr-verify FAIL at $(date -u +%FT%TZ): setup, a blocking gate, or required check-run publication did not complete successfully on the chore/hf-sync head (Python 3.12 gate scope; the contract job reports its own outcome). Skipped gates have no check run; no CodeQL or CI-matrix result is claimed. See the run log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" || true
+          exit 1
+
+  contract:
+    # Runs the SAME four commands as the 'contract' job in
+    # hf-dataset-contract.yml on the pinned sync head (Python 3.11, same
+    # pinned actions, same dependency pins) and publishes the actual
+    # outcome under the exact required context name "contract".
+    # A skipped gate (no open sync PR) runs nothing and publishes nothing.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Find the open sync PR and pin its head SHA
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          PR_JSON="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --head chore/hf-sync --json number,headRefOid --jq '.[0] // empty')"
+          if [ -z "$PR_JSON" ]; then
+            echo "::notice::No open chore/hf-sync PR; nothing to verify."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            PR="$(printf '%s' "$PR_JSON" | jq -r '.number')"
+            SHA="$(printf '%s' "$PR_JSON" | jq -r '.headRefOid')"
+            if [ -z "$PR" ] || [ "$PR" = "null" ] || [ -z "$SHA" ] || [ "$SHA" = "null" ]; then
+              echo "::error::The open sync PR did not yield a usable number and head SHA."
+              exit 1
+            fi
+            echo "Sync PR #$PR found; contract gate verifying pinned head $SHA."
+            {
+              echo "number=$PR"
+              echo "sha=$SHA"
+              echo "skip=false"
+            } >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: steps.find.outputs.skip != 'true'
+        with:
+          ref: ${{ steps.find.outputs.sha }}
+      - name: Set up Python 3.11
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: steps.find.outputs.skip != 'true'
+        with:
+          python-version: "3.11"
+      - name: Install contract dependencies
+        if: steps.find.outputs.skip != 'true'
+        run: pip install --quiet "pyarrow>=16,<24" "PyYAML>=6,<7" "huggingface_hub==2.0.0"
+      - name: Reject a stale or malformed checked source index
+        id: c1
+        if: steps.find.outputs.skip != 'true'
+        continue-on-error: true
+        run: python scripts/publish_hf_dataset.py --check-index
+      - name: Test atomic publication and complete-tree readback
+        id: c2
+        if: steps.find.outputs.skip != 'true'
+        continue-on-error: true
+        env:
+          PYTHONPATH: scripts
+        run: python scripts/test_publish_hf_dataset.py
+      - name: Validate card metadata, viewer schema, and empty chains
+        id: c3
+        if: steps.find.outputs.skip != 'true'
+        continue-on-error: true
+        run: python scripts/test_hf_dataset_contract.py
+      - name: Validate the publisher lock, client pin, and anonymous readers
+        id: c4
+        if: steps.find.outputs.skip != 'true'
+        continue-on-error: true
+        run: python scripts/test_hf_workflow_contract.py
+      - name: Publish contract check run (required context; same commands as hf-dataset-contract.yml)
+        if: ${{ !cancelled() && steps.find.outputs.skip != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ steps.find.outputs.sha }}
+          C1: ${{ steps.c1.outcome }}
+          C2: ${{ steps.c2.outcome }}
+          C3: ${{ steps.c3.outcome }}
+          C4: ${{ steps.c4.outcome }}
+        run: |
+          set -euo pipefail
+          [ -n "$C1" ] || C1="did-not-run"
+          [ -n "$C2" ] || C2="did-not-run"
+          [ -n "$C3" ] || C3="did-not-run"
+          [ -n "$C4" ] || C4="did-not-run"
+          if [ "$C1" = "success" ] && [ "$C2" = "success" ] && [ "$C3" = "success" ] && [ "$C4" = "success" ]; then
+            CONCLUSION=success
+          else
+            CONCLUSION=failure
+          fi
+          RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          COMPLETED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          CHECK_NAME="contract"
+          SUMMARY="Actual outcomes of the same four commands as the 'contract' job in hf-dataset-contract.yml, executed on $HEAD_SHA with Python 3.11: scripts/publish_hf_dataset.py --check-index => $C1; scripts/test_publish_hf_dataset.py => $C2; scripts/test_hf_dataset_contract.py => $C3; scripts/test_hf_workflow_contract.py => $C4. Published under the required context name because these exact commands executed on this head SHA. Workflow run: $RUN_URL."
+          gh api --method POST "repos/$GITHUB_REPOSITORY/check-runs" -f head_sha="$HEAD_SHA" -f name="$CHECK_NAME" -f status=completed -f conclusion="$CONCLUSION" -f completed_at="$COMPLETED_AT" -f details_url="$RUN_URL" -f "output[title]=$CHECK_NAME: $CONCLUSION" -f "output[summary]=$SUMMARY"
+      - name: Enforce contract gate outcomes
+        if: ${{ !cancelled() && steps.find.outputs.skip != 'true' }}
+        env:
+          C1: ${{ steps.c1.outcome }}
+          C2: ${{ steps.c2.outcome }}
+          C3: ${{ steps.c3.outcome }}
+          C4: ${{ steps.c4.outcome }}
+        run: |
+          set -euo pipefail
+          if [ "$C1" != "success" ] || [ "$C2" != "success" ] || [ "$C3" != "success" ] || [ "$C4" != "success" ]; then
+            echo "::error::Contract gate commands did not all succeed (check-index=$C1, publish-readback=$C2, dataset-contract=$C3, workflow-contract=$C4); refusing PASS."
+            exit 1
+      - name: Post FAIL verdict (contract job)
+        if: failure() && steps.find.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh pr comment "${{ steps.find.outputs.number }}" --body "sync-pr-verify contract gate FAIL at $(date -u +%FT%TZ): one or more of the four hf-dataset-contract.yml commands did not succeed on the chore/hf-sync head (Python 3.11 scope). The 'contract' check run was published with the actual outcome. See the run log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" || true
           exit 1
