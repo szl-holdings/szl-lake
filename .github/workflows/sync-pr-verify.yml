@@ -243,7 +243,7 @@ jobs:
           python-version: "3.11"
       - name: Install contract dependencies
         if: steps.find.outputs.skip != 'true'
-        run: pip install --quiet "pyarrow>=16,<24" "PyYAML>=6,<7" "huggingface_hub>=2.0.0"
+        run: pip install --quiet "pyarrow>=16,<24" "PyYAML>=6,<7" "huggingface_hub==2.0.0"
       - name: Reject a stale or malformed checked source index
         id: c1
         if: steps.find.outputs.skip != 'true'
