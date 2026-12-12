@@ -1,0 +1,96 @@
+# Verifies the open GITHUB_TOKEN-authored HF sync PR (chore/hf-sync).
+#
+# Root cause this fixes: sync-from-hf.yml pushes the branch and opens the PR
+# with github.token (github-actions[bot]). GitHub structurally never runs
+# pull_request-triggered workflows on PRs opened by GITHUB_TOKEN, so the sync
+# PR (e.g. #127) reports zero checks forever. No secret is introduced: instead
+# of making the bot PR trigger CI, a scheduled gate runs the SAME blocking
+# commands as base-python-ci.yml against the sync branch head and posts the
+# verdict into the open sync PR. Keep the gate steps in sync with
+# base-python-ci.yml (ruff E9/F blocking, full ruleset informational, pytest
+# tests/ blocking).
+#
+# Honest scope: single interpreter (3.12). The 3.11/3.12 matrix runs on
+# human/App PRs; the sync PR's diff is manifest JSON + lake_index.json only.
+# The verdict comment states this scope; it never claims matrix equivalence.
+name: sync-pr-verify
+on:
+  schedule: [{ cron: "43 */6 * * *" }] # 30 min after sync-from-hf (13 */6)
+  workflow_dispatch:
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Find the open sync PR
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          PR="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --head chore/hf-sync --json number --jq '.[0].number // empty')"
+          if [ -z "$PR" ]; then
+            echo "::notice::No open chore/hf-sync PR; nothing to verify."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Sync PR #$PR found; verifying its head."
+            echo "number=$PR" >> "$GITHUB_OUTPUT"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.find.outputs.skip != 'true'
+        with:
+          ref: chore/hf-sync
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: steps.find.outputs.skip != 'true'
+        with:
+          python-version: "3.12"
+      - name: Install toolchain
+        if: steps.find.outputs.skip != 'true'
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ruff pytest
+      - name: Install the package
+        if: steps.find.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          if [ -f pyproject.toml ]; then
+            if grep -qE '^\s*(dev|test|tests)\s*=\s*\[' pyproject.toml; then
+              python -m pip install -e ".[dev]"
+            else
+              python -m pip install -e .
+            fi
+          fi
+          if [ -f requirements.txt ]; then python -m pip install -r requirements.txt; fi
+          if [ -f requirements-dev.txt ]; then python -m pip install -r requirements-dev.txt; fi
+          if [ -f requirements-test.txt ]; then python -m pip install -r requirements-test.txt; fi
+      - name: Ruff (blocking: E9/F)
+        if: steps.find.outputs.skip != 'true'
+        run: ruff check . --output-format github --select E9,F
+      - name: Ruff (full ruleset, informational)
+        if: steps.find.outputs.skip != 'true'
+        run: ruff check . --statistics --exit-zero
+      - name: Pytest (blocking)
+        if: steps.find.outputs.skip != 'true'
+        run: |
+          if [ -d tests ]; then
+            pytest -q tests
+          else
+            echo "::notice::No tests/ directory; base gate defers to repo-specific suites."
+          fi
+      - name: Post PASS verdict
+        if: success() && steps.find.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh pr comment "${{ steps.find.outputs.number }}" --body "sync-pr-verify PASS at $(date -u +%FT%TZ): ruff E9/F clean, full ruleset informational, pytest tests/ green on Python 3.12 (single-interpreter scope; the sync diff is manifest JSON + lake_index.json). Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+      - name: Post FAIL verdict
+        if: failure() && steps.find.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh pr comment "${{ steps.find.outputs.number }}" --body "sync-pr-verify FAIL at $(date -u +%FT%TZ): the gate commands from base-python-ci.yml failed on the chore/hf-sync head (Python 3.12, ruff E9/F + pytest tests/). See the run log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" || true
+          exit 1
