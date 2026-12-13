@@ -98,7 +98,7 @@ jobs:
           if [ -f requirements.txt ]; then python -m pip install -r requirements.txt; fi
           if [ -f requirements-dev.txt ]; then python -m pip install -r requirements-dev.txt; fi
           if [ -f requirements-test.txt ]; then python -m pip install -r requirements-test.txt; fi
-      - name: Ruff (blocking: E9/F)
+      - name: "Ruff (blocking: E9/F)"
         id: ruff_blocking
         if: steps.find.outputs.skip != 'true'
         continue-on-error: true
