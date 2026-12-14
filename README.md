@@ -28,6 +28,10 @@ The SZL Data Lake is the diligence-defensible corpus of governance receipts for 
 
 ---
 
+## Scope and data boundary
+
+The GitHub repository holds the README, small JSON indexes, and manifest pointers. The Hugging Face dataset `SZLHOLDINGS/szl-lake` is canonical for all NDJSON receipts and large binaries. Clinical status and clinical-data acceptance are UNKNOWN; the excerpt does not state that the repository is non-clinical or define a patient-data or PHI policy.
+
 ## Lake Directories (7)
 
 | Directory | Contents |
@@ -46,6 +50,15 @@ The SZL Data Lake is the diligence-defensible corpus of governance receipts for 
 ## How to verify
 
 ### 0 — One command, offline
+
+## What this is NOT
+
+- The GitHub repository is not the canonical location for NDJSON receipts or large binaries.
+- Not every Khipu chain carries signatures; as of 2026-09-25, amaru is the only per-organ Parquet chain in `data/khipu/` whose rows carry signatures.
+- Quant receipts are ADVISORY / PAPER-ONLY: no execution, no custody, and not financial advice; verification covers integrity and origin only.
+- Offline verification cannot cover cosign-keyless rows, GitHub↔HF equality, or Rekor anchors.
+- The supply-chain self-attestation does not claim FedRAMP, Iron Bank, or CMMC.
+- Λ = Conjecture 1 is advisory, never "green" or a theorem.
 
 ```bash
 git clone https://github.com/szl-holdings/szl-lake && cd szl-lake
