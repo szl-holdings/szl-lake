@@ -41,7 +41,9 @@ Governance evidence archive: attestations, SBOMs, doctrine snapshots, publicatio
 
 ## Layout
 
-attestations/ · sboms/ · doctrine/ · receipts/ · khipu/ · papers/ · quant/ · trajectories/ · lake_index.json · DATASET_PROVENANCE.json
+Read the receipt files at `khipu/*_receipts.parquet`. The source index also covers `keys/`, `papers/`, `quant/`, `trajectories/`, `LICENSE` and this card.
+
+The publisher generates `lake_index.json` and `DATASET_PROVENANCE.json` for each publication. Pin the dataset revision before comparing records.
 
 ## Use in AI for science
 
@@ -76,4 +78,4 @@ for item in manifest["artifacts"]:
 
 ## Limits
 
-A signature or receipt proves integrity and origin. It does not prove accuracy, safety, performance, compliance or authorization.
+A verified signature links a record to a signing key. A matching hash confirms the bytes against a trusted reference. Neither establishes the accuracy of the recorded claims.
