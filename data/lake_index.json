@@ -9,7 +9,7 @@
     "self_reference": "EXCLUDED_TO_AVOID_HASH_FIXED_POINT"
   },
   "doctrine": "v11 LOCKED 749/14/163",
-  "entries_sha256": "b302b8f550ad800f78478d6b7c32095828de18353c999ee71978889526bfefe2",
+  "entries_sha256": "81f2fb65b2b700dca8f9bae5ee3615b027024cc35b934dcf02eae350f118bdf6",
   "files": [
     {
       "bytes": 18657,
@@ -17,9 +17,9 @@
       "sha256": "9ba9550ad48438d0836ddab3da480b3b69ffa0aac7b7878b5a0039e7ab429411"
     },
     {
-      "bytes": 11692,
+      "bytes": 3234,
       "path": "README.md",
-      "sha256": "af93de255da7b63a958e2b6626c8c04894215eaeee039dd910d5ff8c02266cf8"
+      "sha256": "b2301553847479b5145eeb13d31da61058b3af9cd8b8940b9424d676b4996fd5"
     },
     {
       "bytes": 1850,
@@ -1812,7 +1812,7 @@
       "sha256": "9bf9c8e2de3f92fb24225a7941b4bf3beec9529c457c57054110b3138076cc5b"
     }
   ],
-  "indexed_bytes": 2734767,
+  "indexed_bytes": 2726309,
   "indexed_file_count": 360,
   "lambda": "Conjecture 1 (open)",
   "license": "CC-BY-4.0",
