@@ -472,7 +472,7 @@ class ReceiptLedger:
             return "unparseable_line", "record is not a JSON object"
 
         schema = env.get("schema")
-        if schema not in SUPPORTED_SCHEMAS:
+        if not isinstance(schema, str) or schema not in SUPPORTED_SCHEMAS:
             return "malformed_envelope", (
                 f"schema must be one of {sorted(SUPPORTED_SCHEMAS)!r}, "
                 f"stored {_short(schema)}")
@@ -899,7 +899,7 @@ class ReceiptLedger:
                             continue
 
                         schema = env.get("schema")
-                        if schema not in SUPPORTED_SCHEMAS:
+                        if not isinstance(schema, str) or schema not in SUPPORTED_SCHEMAS:
                             broken.append({
                                 "position": pos,
                                 "kind": "malformed_envelope",
