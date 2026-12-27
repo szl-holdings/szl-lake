@@ -50,6 +50,8 @@ API_PREFIX = "/api/lake/v1"
 # Finite per-process ingress admission. These are source defaults, not a
 # capacity measurement or a substitute for proxy/tenant limits.
 MAX_INGEST_BYTES = 1024 * 1024
+MAX_INGEST_FRAMES = 4096
+INGEST_YIELD_EVERY_FRAMES = 32
 MAX_INGEST_RECEIPTS = 256
 MAX_INGEST_NESTING = 64
 INGEST_BODY_TIMEOUT_SECONDS = 5.0
@@ -66,7 +68,25 @@ class _IngressRejected(ValueError):
 
 
 def _declared_length(request: Request) -> int | None:
-    values = request.headers.getlist("content-length")
+    # ASGI sees server-decoded body events and the headers still visible
+    # at that boundary; this does not attest the original HTTP wire framing.
+    # Normalize names here even if a synthetic/middleware scope retains case.
+    values = []
+    transfers = []
+    for name, value in request.headers.raw:
+        if name.lower() == b"content-length":
+            values.append(value.decode("latin-1"))
+        elif name.lower() == b"transfer-encoding":
+            transfers.append(value)
+    if transfers:
+        if values:
+            raise _IngressRejected(400, "ambiguous_transfer_framing")
+        if (request.scope.get("http_version") != "1.1"
+                or len(transfers) != 1
+                or transfers[0].strip(b" \t").lower() != b"chunked"):
+            raise _IngressRejected(400, "unsupported_transfer_framing")
+        # A sole HTTP/1.1 chunked marker may remain visible after the ASGI
+        # server has dechunked. Consume its body bytes, not chunk syntax.
     if not values:
         return None
     if len(values) != 1 or not values[0].isascii() or not values[0].isdigit():
@@ -80,15 +100,47 @@ def _declared_length(request: Request) -> int | None:
     return size
 
 
-async def _read_ingest_body(request: Request) -> bytes:
+def _check_body_deadline(deadline: float) -> None:
+    if asyncio.get_running_loop().time() >= deadline:
+        raise _IngressRejected(408, "receipt_body_timeout")
+
+
+async def _read_ingest_body(request: Request, deadline: float) -> bytes:
+    _check_body_deadline(deadline)
     declared = _declared_length(request)
     body = bytearray()
-    async for chunk in request.stream():
+    for frame in range(1, MAX_INGEST_FRAMES + 1):
+        # Starlette stream() filters empty frames; receive can be immediately
+        # ready without yielding. Count and time-check every ASGI message.
+        _check_body_deadline(deadline)
+        message = await request.receive()
+        _check_body_deadline(deadline)
+        if not isinstance(message, dict):
+            raise _IngressRejected(400, "invalid_body_event")
+        if message.get("type") == "http.disconnect":
+            raise ClientDisconnect()
+        if message.get("type") != "http.request":
+            raise _IngressRejected(400, "invalid_body_event")
+        chunk = message.get("body", b"")
+        more = message.get("more_body", False)
+        if not isinstance(chunk, bytes) or type(more) is not bool:
+            raise _IngressRejected(400, "invalid_body_event")
         if len(chunk) > MAX_INGEST_BYTES - len(body):
             raise _IngressRejected(413, "receipt_body_too_large")
+        if declared is not None and len(chunk) > declared - len(body):
+            raise _IngressRejected(400, "content_length_mismatch")
         body.extend(chunk)
+        if not more:
+            break
+        if frame == MAX_INGEST_FRAMES:
+            raise _IngressRejected(413, "receipt_body_too_many_frames")
+        if frame % INGEST_YIELD_EVERY_FRAMES == 0:
+            await asyncio.sleep(0)
+    else:
+        raise _IngressRejected(413, "receipt_body_too_many_frames")
     if declared is not None and len(body) != declared:
         raise _IngressRejected(400, "content_length_mismatch")
+    _check_body_deadline(deadline)
     return bytes(body)
 
 
@@ -216,8 +268,14 @@ async def post_receipts(request: Request):
     handed_off = False
     try:
         try:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + INGEST_BODY_TIMEOUT_SECONDS
             raw = await asyncio.wait_for(
-                _read_ingest_body(request), timeout=INGEST_BODY_TIMEOUT_SECONDS)
+                _read_ingest_body(request, deadline),
+                timeout=max(0.0, deadline - loop.time()))
+            # wait_for alone is not a deadline fence if receive never yields.
+            # Recheck immediately before durable-worker admission.
+            _check_body_deadline(deadline)
         except asyncio.TimeoutError:
             return JSONResponse(status_code=408, content={"error": "receipt_body_timeout"})
         except ClientDisconnect:

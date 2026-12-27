@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
+import time
 import json
 import importlib.util
 import tempfile
@@ -46,19 +48,23 @@ class IngestLimits(unittest.IsolatedAsyncioTestCase):
         else:
             server.app.state.ledger = self.previous
 
-    async def post(self, chunks, headers=(), delay=0, disconnect=False):
+    async def post(self, chunks, headers=(), delay=0, disconnect=False, http_version='1.1', on_receive=None, raw_events=False):
         messages = []
-        queue = list(chunks)
+        queue = deque(chunks)
         reads = 0
 
         async def receive():
             nonlocal reads
             reads += 1
+            if on_receive is not None:
+                on_receive(reads)
             if delay:
                 await asyncio.sleep(delay)
             if not queue:
                 return {"type": "http.disconnect"}
-            data = queue.pop(0)
+            data = queue.popleft()
+            if raw_events:
+                return data
             return {"type": "http.request", "body": data,
                     "more_body": bool(queue) or disconnect}
 
@@ -67,7 +73,7 @@ class IngestLimits(unittest.IsolatedAsyncioTestCase):
 
         scope = {
             "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
-            "http_version": "1.1", "method": "POST", "scheme": "http",
+            "http_version": http_version, "method": "POST", "scheme": "http",
             "path": PATH, "raw_path": PATH.encode(), "root_path": "",
             "query_string": b"", "headers": list(headers),
             "client": ("127.0.0.1", 10000), "server": ("test", 80),
@@ -121,6 +127,100 @@ class IngestLimits(unittest.IsolatedAsyncioTestCase):
                 status, _, _ = await self.post([b"{}"], headers)
                 self.assertEqual(status, 400)
                 self.clean()
+
+    async def test_immediately_ready_empty_frame_flood_does_not_bypass_deadline(self):
+        body = b'{"organ":"audit","id":"flood"}'
+        with patch.multiple(server, create=True, INGEST_BODY_TIMEOUT_SECONDS=0.001,
+                            MAX_INGEST_FRAMES=200001):
+            status, result, reads = await self.post([b""] * 100000 + [body])
+        self.assertEqual((status, result.get("error")), (408, "receipt_body_timeout"))
+        self.assertLess(reads, 100001)
+        self.clean()
+
+    async def test_frame_cap_includes_empty_frames_and_exact_cap_allowed(self):
+        body = b'{"organ":"audit","id":"frame-limit"}'
+        with patch.object(server, "MAX_INGEST_FRAMES", 4, create=True):
+            status, result, reads = await self.post([b""] * 4 + [body])
+            self.assertEqual((status, result.get("error"), reads),
+                             (413, "receipt_body_too_many_frames", 4))
+            self.clean()
+            status, _, reads = await self.post([b"", body[:8], b"", body[8:]])
+            self.assertEqual((status, reads), (200, 4))
+            self.assertEqual(len(self.ledger.query()), 1)
+
+    async def test_visible_transfer_framing_conflict_and_unsupported_values(self):
+        body = b'{"organ":"audit","id":"framing"}'
+        bad = [
+            ([(b"content-length", str(len(body)).encode()), (b"transfer-encoding", b"chunked")], "1.1"),
+            ([(b"Content-Length", str(len(body)).encode()), (b"Transfer-Encoding", b"chunked")], "1.1"),
+            ([(b"transfer-encoding", b"chunked"), (b"transfer-encoding", b"chunked")], "1.1"),
+            ([(b"transfer-encoding", b"gzip, chunked")], "1.1"),
+            ([(b"transfer-encoding", b"gzip")], "1.1"),
+            ([(b"transfer-encoding", b"chunked")], "2"),
+        ]
+        for headers, version in bad:
+            with self.subTest(headers=headers, version=version):
+                status, _, reads = await self.post([body], headers, http_version=version)
+                self.assertEqual((status, reads), (400, 0))
+                self.clean()
+
+    async def test_immediate_frames_cooperatively_yield_to_other_task(self):
+        body = b'{"organ":"audit","id":"fair"}'
+        entered = asyncio.Event()
+        serviced = asyncio.Event()
+        async def watcher():
+            await entered.wait()
+            serviced.set()
+        task = asyncio.create_task(watcher())
+        def on_receive(count):
+            if count == 1:
+                entered.set()
+            if count == server.INGEST_YIELD_EVERY_FRAMES + 1:
+                self.assertTrue(serviced.is_set())
+        try:
+            with patch.object(server, "INGEST_BODY_TIMEOUT_SECONDS", 1):
+                status, _, reads = await self.post(
+                    [b""] * (server.INGEST_YIELD_EVERY_FRAMES * 2) + [body],
+                    on_receive=on_receive)
+            self.assertEqual(status, 200)
+            self.assertEqual(reads, server.INGEST_YIELD_EVERY_FRAMES * 2 + 1)
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def test_invalid_asgi_event_refused_without_append(self):
+        for event in (None, {"type": "unexpected.event"},
+                      {"type": "http.request", "body": "not bytes"},
+                      {"type": "http.request", "body": b"{}", "more_body": 1}):
+            with self.subTest(event=event):
+                status, result, reads = await self.post([event], raw_events=True)
+                self.assertEqual((status, result.get("error"), reads),
+                                 (400, "invalid_body_event", 1))
+                self.clean()
+
+    async def test_legitimate_dechunked_asgi_and_http2_body(self):
+        body = b'{"organ":"audit","id":"dechunked"}'
+        status, _, reads = await self.post([body[:12], b"", body[12:]],
+                                         [(b"transfer-encoding", b"ChUnKeD")])
+        self.assertEqual((status, reads), (200, 3))
+        status, _, _ = await self.post([body], [], http_version="2")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(self.ledger.query()), 1)
+
+    async def test_expired_after_body_read_is_rejected_before_worker_admission(self):
+        body = b'{"organ":"audit","id":"late-read"}'
+        async def late(*_args):
+            # Synthetic non-yielding return after the body budget.
+            time.sleep(0.02)
+            return body
+        with patch.object(server, "_read_ingest_body", side_effect=late), \
+             patch.object(server, "INGEST_BODY_TIMEOUT_SECONDS", 0.001), \
+             patch.object(server, "_ingest", side_effect=AssertionError("worker entered")) as ingest:
+            status, result, _ = await self.post([body])
+        self.assertEqual((status, result.get("error")), (408, "receipt_body_timeout"))
+        ingest.assert_not_called()
+        self.clean()
 
     async def test_overlimit_batch_rejected_before_any_append(self):
         for body, ct in [
