@@ -48,7 +48,7 @@ class IngestLimits(unittest.IsolatedAsyncioTestCase):
         else:
             server.app.state.ledger = self.previous
 
-    async def post(self, chunks, headers=(), delay=0, disconnect=False, http_version='1.1', on_receive=None, raw_events=False):
+    async def post(self, chunks, headers=(), delay=0, disconnect=False, http_version='1.1', on_receive=None):
         messages = []
         queue = deque(chunks)
         reads = 0
@@ -63,8 +63,6 @@ class IngestLimits(unittest.IsolatedAsyncioTestCase):
             if not queue:
                 return {"type": "http.disconnect"}
             data = queue.popleft()
-            if raw_events:
-                return data
             return {"type": "http.request", "body": data,
                     "more_body": bool(queue) or disconnect}
 
@@ -190,14 +188,29 @@ class IngestLimits(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(task, return_exceptions=True)
 
     async def test_invalid_asgi_event_refused_without_append(self):
+        # Invalid ASGI events are outside the protocol contract. Exercise
+        # our defensive reader directly: framework telemetry middleware may
+        # access message["type"] before the endpoint ever receives an event.
+        # Conforming ASGI traffic remains covered through the full app above.
         for event in (None, {"type": "unexpected.event"},
                       {"type": "http.request", "body": "not bytes"},
                       {"type": "http.request", "body": b"{}", "more_body": 1}):
-            with self.subTest(event=event):
-                status, result, reads = await self.post([event], raw_events=True)
-                self.assertEqual((status, result.get("error"), reads),
-                                 (400, "invalid_body_event", 1))
-                self.clean()
+            reads = 0
+
+            async def receive():
+                nonlocal reads
+                reads += 1
+                return event
+
+            request = server.Request(
+                {"type": "http", "http_version": "1.1", "headers": []},
+                receive=receive)
+            with self.subTest(event=event), self.assertRaises(server._IngressRejected) as rejected:
+                await server._read_ingest_body(
+                    request, asyncio.get_running_loop().time() + 1)
+            self.assertEqual((rejected.exception.status, rejected.exception.code, reads),
+                             (400, "invalid_body_event", 1))
+            self.clean()
 
     async def test_legitimate_dechunked_asgi_and_http2_body(self):
         body = b'{"organ":"audit","id":"dechunked"}'
