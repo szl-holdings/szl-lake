@@ -27,7 +27,9 @@ def acknowledgment(receipt=RECEIPT, duplicate=False):
 
 class Response(io.BytesIO):
     status = 200
-    headers = {"Content-Type": "application/json"}
+    def __init__(self, raw):
+        super().__init__(raw)
+        self.headers = {"Content-Type": "application/json", "Content-Length": str(len(raw))}
     def geturl(self):
         return "https://example.invalid/api/lake/v1/receipts"
 
@@ -37,7 +39,7 @@ class AcknowledgmentTests(unittest.TestCase):
         raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
         response = Response(raw)
         response.status = status
-        response.headers = {"Content-Type": content_type}
+        response.headers = {"Content-Type": content_type, "Content-Length": str(len(raw))}
         with patch.object(client.urllib.request, "urlopen", return_value=response) as direct:
             with patch.object(client.urllib.request, "build_opener",
                               return_value=SimpleNamespace(open=direct)):
@@ -300,7 +302,7 @@ class RealWireFramingTests(unittest.TestCase):
                 except (BrokenPipeError, ConnectionResetError):
                     # Header-invalid fixtures are deliberately rejected before
                     # the client reads a body; an early close is expected.
-                    if mode not in ("duplicate_length", "invalid_length", "ambiguous"):
+                    if mode not in ("duplicate_length", "invalid_length", "ambiguous", "chunked", "close", "incomplete_chunk"):
                         raise
                 self.close_connection = True
 
@@ -322,8 +324,8 @@ class RealWireFramingTests(unittest.TestCase):
                 self.assertFalse(result["ok"])
                 self.assertEqual(result["delivery_state"], "UNKNOWN")
 
-    def test_complete_length_chunked_and_close_delimited_are_accepted(self):
-        for mode in ("exact", "chunked", "close"):
+    def test_single_exact_content_length_is_accepted(self):
+        for mode in ("exact",):
             with self.subTest(mode=mode):
                 result = self.attempt(mode)
                 self.assertTrue(result["ok"])
@@ -331,6 +333,13 @@ class RealWireFramingTests(unittest.TestCase):
                 self.assertFalse(result["signature_verified"])
                 self.assertFalse(result["durability_verified"])
 
+
+    def test_chunked_and_close_delimited_are_explicitly_unsupported(self):
+        for mode in ("chunked", "close"):
+            with self.subTest(mode=mode):
+                result = self.attempt(mode)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["delivery_state"], "UNKNOWN")
 
 class EndpointFormsTests(unittest.TestCase):
     def test_origin_is_completed_once(self):
