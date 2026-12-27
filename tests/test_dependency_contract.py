@@ -19,6 +19,7 @@ PYPROJECT = REPO_ROOT / "pyproject.toml"
 # Top-level import name -> distribution the serve extra must list.
 SERVE_IMPORTS = {
     "fastapi": "fastapi",
+    "starlette": "starlette",
     "uvicorn": "uvicorn",
 }
 FIRST_PARTY = frozenset({
@@ -142,6 +143,7 @@ def test_negative_control_dropped_extra_fails():
     pyproject = '[project.optional-dependencies]\nserve = [\n  "fastapi>=0.110",\n]\n'
     problems = contract_problems(source, pyproject)
     assert any("uvicorn" in problem for problem in problems)
+    assert any("starlette" in problem for problem in problems)
 
 
 def test_negative_control_planted_import_fails():
@@ -161,7 +163,7 @@ def test_negative_control_planted_import_after_a_stdlib_name_fails():
 
 def test_negative_control_current_server_is_not_stdlib_only():
     names = {name for name, _line in third_party(server_imports(SERVER.read_text(encoding="utf-8")))}
-    assert names == {"fastapi", "uvicorn"}
+    assert names == {"fastapi", "starlette", "uvicorn"}
 
 
 if __name__ == "__main__":
