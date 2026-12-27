@@ -121,6 +121,69 @@ class AcknowledgmentTests(unittest.TestCase):
                    "results": [acknowledgment(), acknowledgment(duplicate=True)]}
         self.assertIs(self.emit(payload, receipts=[RECEIPT, RECEIPT])["ok"], True)
 
+    def test_impossible_row_position_and_zero_head_never_acknowledge(self):
+        for fields in ({"chain_index": 2}, {"ledger_offset": 2},
+                       {"chain_head": "0" * 64}, {"ok": "false"}):
+            with self.subTest(fields=fields):
+                result = self.emit({**acknowledgment(), **fields})
+                self.assertIs(result["ok"], False)
+                self.assertEqual(result["delivery_state"], "UNKNOWN")
+
+    def test_batch_rejects_repeated_acceptance_or_conflicting_identity(self):
+        conflict = {**RECEIPT, "value": "different"}
+        cases = [
+            ([RECEIPT, RECEIPT], [acknowledgment(), {
+                **acknowledgment(), "chain_index": 2, "ledger_offset": 2, "chain_head": "b" * 64}]),
+            ([RECEIPT, conflict], [acknowledgment(), {
+                **acknowledgment(conflict), "chain_index": 2, "ledger_offset": 2, "chain_head": "b" * 64}]),
+        ]
+        for receipts, rows in cases:
+            with self.subTest(receipts=receipts):
+                result = self.emit({"accepted": 2, "duplicates": 0, "total": 2, "results": rows}, receipts=receipts)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["delivery_state"], "UNKNOWN")
+
+    def test_batch_rejects_impossible_per_organ_sequence(self):
+        second = {**RECEIPT, "id": "fixture-2"}
+        prev = {**acknowledgment(), "chain_index": 5, "ledger_offset": 5}
+        for row in (
+            {**acknowledgment(second), "chain_index": 4, "ledger_offset": 4, "chain_head": "b" * 64},
+            {**acknowledgment(second), "chain_index": 5, "ledger_offset": 5},
+            {**acknowledgment(second, duplicate=True), "chain_index": 5, "ledger_offset": 5, "chain_head": "b" * 64},
+            {**acknowledgment(second), "chain_index": 6, "ledger_offset": 6},
+        ):
+            with self.subTest(row=row):
+                result = self.emit({"accepted": 1 + row["accepted"], "duplicates": int(row["duplicate"]),
+                                    "total": 2, "results": [prev, row]}, receipts=[RECEIPT, second])
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["delivery_state"], "UNKNOWN")
+
+    def test_interleaved_orgs_and_external_writer_advancement_remain_valid(self):
+        other = {**RECEIPT, "organ": "other"}
+        second = {**RECEIPT, "id": "fixture-2"}
+        rows = [{**acknowledgment(), "chain_index": 5, "ledger_offset": 5},
+                acknowledgment(other),
+                {**acknowledgment(second), "chain_index": 8, "ledger_offset": 8, "chain_head": "c" * 64}]
+        result = self.emit({"accepted": 3, "duplicates": 0, "total": 3, "results": rows},
+                           receipts=[RECEIPT, other, second])
+        self.assertTrue(result["ok"])
+
+    def test_actual_native_store_acknowledgments_preserve_duplicates(self):
+        from tempfile import TemporaryDirectory
+        from szl_lake_store import ReceiptLedger
+
+        other = {**RECEIPT, "organ": "other"}
+        second = {**RECEIPT, "id": "fixture-2"}
+        receipts = [RECEIPT, second, RECEIPT, other]
+        with TemporaryDirectory() as temp:
+            ledger = ReceiptLedger(temp)
+            payload = ledger.append_batch(receipts)
+            self.assertEqual((payload["accepted"], payload["duplicates"]), (3, 1))
+            self.assertEqual(payload["results"][2]["chain_index"], 2)
+            self.assertTrue(client._valid_ack(payload, receipts))
+            self.assertTrue(ledger.verify_chain("test")["ok"])
+            self.assertTrue(ledger.verify_chain("other")["ok"])
+
     def test_request_snapshot_cannot_be_changed_by_transport(self):
         rec = copy.deepcopy(RECEIPT)
         raw = json.dumps(acknowledgment(rec)).encode()
@@ -188,6 +251,85 @@ class TransportBoundaryTests(unittest.TestCase):
         self.assertIs(result["ok"], False)
         self.assertEqual(result["delivery_state"], "UNKNOWN")
         builder.return_value.open.assert_called_once()
+
+
+class RealWireFramingTests(unittest.TestCase):
+    """Use actual urllib/http.client on disposable loopback HTTP only."""
+    def attempt(self, mode):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        raw = json.dumps(acknowledgment()).encode()
+        calls = []
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers["Content-Length"])
+                body = json.loads(self.rfile.read(n))
+                calls.append(body)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Connection", "close")
+                if mode == "truncated":
+                    self.send_header("Content-Length", str(len(raw) + 40))
+                elif mode == "duplicate_length":
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("Content-Length", str(len(raw) + 40))
+                elif mode == "invalid_length":
+                    self.send_header("Content-Length", "invalid")
+                elif mode == "exact":
+                    self.send_header("Content-Length", str(len(raw)))
+                elif mode in ("chunked", "incomplete_chunk", "ambiguous"):
+                    self.send_header("Transfer-Encoding", "chunked")
+                    if mode == "ambiguous":
+                        self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                try:
+                    if mode in ("chunked", "incomplete_chunk", "ambiguous"):
+                        self.wfile.write(f"{len(raw):x}\r\n".encode() + raw + b"\r\n")
+                        if mode != "incomplete_chunk":
+                            self.wfile.write(b"0\r\n\r\n")
+                    else:
+                        self.wfile.write(raw)
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    # Header-invalid fixtures are deliberately rejected before
+                    # the client reads a body; an early close is expected.
+                    if mode not in ("duplicate_length", "invalid_length", "ambiguous"):
+                        raise
+                self.close_connection = True
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.01), daemon=True)
+            thread.start()
+            try:
+                result = client.emit_receipt(RECEIPT, base_url=f"http://127.0.0.1:{server.server_port}", timeout=2)
+            finally:
+                server.shutdown()
+                thread.join(2)
+        self.assertEqual(calls, [RECEIPT])  # no automatic retry
+        return result
+
+    def test_valid_json_prefix_cannot_qualify_incomplete_wire_response(self):
+        for mode in ("truncated", "duplicate_length", "invalid_length", "incomplete_chunk", "ambiguous"):
+            with self.subTest(mode=mode):
+                result = self.attempt(mode)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["delivery_state"], "UNKNOWN")
+
+    def test_complete_length_chunked_and_close_delimited_are_accepted(self):
+        for mode in ("exact", "chunked", "close"):
+            with self.subTest(mode=mode):
+                result = self.attempt(mode)
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["delivery_state"], "SINK_ACKNOWLEDGED")
+                self.assertFalse(result["signature_verified"])
+                self.assertFalse(result["durability_verified"])
 
 
 class EndpointFormsTests(unittest.TestCase):

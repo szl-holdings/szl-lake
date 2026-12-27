@@ -4,6 +4,8 @@ Doctrine v11 LOCKED 749/14/163 | kernel c7c0ba17 | Λ = Conjecture 1 (OPEN)
 Set SZL_RECEIPT_SINK to the existing ledger origin. A success means that the
 sink acknowledged the exact serialized receipts; it does not independently
 verify signatures, chain history, disk durability, or production readiness.
+The acknowledgment must also have complete HTTP framing and internally
+consistent per-organ chain positions. These checks are not a chain replay.
 No queue or automatic retry is created. Callers must inspect the returned
 status: missing configuration is NOT_CONFIGURED, invalid local input is
 NOT_SENT, and a failed/ambiguous HTTP attempt leaves delivery UNKNOWN. A timeout
@@ -82,7 +84,8 @@ def _body_hash(receipt):
 
 
 def _acknowledges(row, receipt):
-    if not isinstance(row, dict) or "error" in row or row.get("ok") is False:
+    if (not isinstance(row, dict) or "error" in row
+            or ("ok" in row and row["ok"] is not True)):
         return False
     accepted, duplicate = row.get("accepted"), row.get("duplicate")
     if type(accepted) is not bool or type(duplicate) is not bool or accepted == duplicate:
@@ -100,12 +103,18 @@ def _acknowledges(row, receipt):
     for key in ("chain_index", "ledger_offset"):
         if type(row.get(key)) is not int or row[key] < 1:
             return False
+    # The native store counts one committed record per chain index; even a
+    # duplicate reports the current organ head/count, not a new append.
+    if row["chain_index"] != row["ledger_offset"]:
+        return False
     head = row.get("chain_head")
-    return isinstance(head, str) and _HEX64.fullmatch(head) is not None
+    return (isinstance(head, str) and _HEX64.fullmatch(head) is not None
+            and head != "0" * 64)
 
 
 def _valid_ack(payload, receipts):
-    if not isinstance(payload, dict) or "error" in payload or payload.get("ok") is False:
+    if (not isinstance(payload, dict) or "error" in payload
+            or ("ok" in payload and payload["ok"] is not True)):
         return False
     # The native server returns the single-receipt envelope even for one NDJSON row.
     if len(receipts) == 1 and "results" not in payload:
@@ -120,8 +129,61 @@ def _valid_ack(payload, receipts):
         return False
     if not all(_acknowledges(row, rec) for row, rec in zip(rows, receipts)):
         return False
+    # Independent writers can advance a given organ between batch elements,
+    # so increments may exceed one. Regression, a different head at the same
+    # index, or accepting the same identity twice cannot describe this store.
+    positions = {}
+    identities = {}
+    for row in rows:
+        organ = row["organ"]
+        index, head = row["chain_index"], row["chain_head"]
+        if organ in positions:
+            previous_index, previous_head = positions[organ]
+            if index < previous_index:
+                return False
+            if index == previous_index and (row["accepted"] or head != previous_head):
+                return False
+            if index > previous_index and head == previous_head:
+                return False
+        positions[organ] = (index, head)
+        identity = (organ, row["receipt_id"])
+        if identity in identities and (row["accepted"] or identities[identity] != row["receipt_body_hash"]):
+            return False
+        identities[identity] = row["receipt_body_hash"]
     return (payload["accepted"] == sum(row["accepted"] for row in rows)
             and payload["duplicates"] == sum(row["duplicate"] for row in rows))
+
+
+def _header_values(headers, name):
+    if hasattr(headers, "get_all"):
+        return headers.get_all(name) or []
+    value = headers.get(name)
+    return [] if value is None else [value]
+
+
+def _ack_length(headers):
+    """Fail closed on ambiguous framing; urllib's sized read can return EOF
+    before the advertised Content-Length without raising IncompleteRead."""
+    lengths = _header_values(headers, "Content-Length")
+    transfers = _header_values(headers, "Transfer-Encoding")
+    if transfers:
+        if lengths or len(transfers) != 1 or transfers[0].strip().lower() != "chunked":
+            raise ValueError("ambiguous receipt acknowledgment framing")
+        return None
+    if not lengths:
+        return None
+    if len(lengths) != 1:
+        raise ValueError("ambiguous receipt acknowledgment framing")
+    raw = lengths[0].strip(" \t")
+    if not raw.isascii() or not raw.isdigit():
+        raise ValueError("invalid receipt acknowledgment length")
+    digits = raw.lstrip("0") or "0"
+    if len(digits) > len(str(MAX_ACK_BYTES)):
+        raise ValueError("receipt acknowledgment exceeds byte bound")
+    length = int(digits)
+    if length > MAX_ACK_BYTES:
+        raise ValueError("receipt acknowledgment exceeds byte bound")
+    return length
 
 
 def _failure(reason, state, status=None):
@@ -176,9 +238,15 @@ def _emit(value, *, batch, base_url, timeout):
             content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
             if content_type != "application/json":
                 return _failure("receipt acknowledgment is not JSON", "UNKNOWN", status)
+            try:
+                declared = _ack_length(response.headers)
+            except ValueError as exc:
+                return _failure(str(exc), "UNKNOWN", status)
             raw = response.read(MAX_ACK_BYTES + 1)
             if len(raw) > MAX_ACK_BYTES:
                 return _failure("receipt acknowledgment exceeds byte bound", "UNKNOWN", status)
+            if (declared is not None and len(raw) != declared):
+                return _failure("incomplete receipt acknowledgment", "UNKNOWN", status)
             try:
                 payload = _strict_json(raw.decode("utf-8"))
                 valid = _valid_ack(payload, receipts)
