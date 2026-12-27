@@ -617,16 +617,21 @@ def test_finite_values_and_strings_still_round_trip(client):
 
 
 
-def _route_client_to_fixture(c, monkeypatch, reply=None):
+def _route_client_to_fixture(c, monkeypatch, reply=None, *, rewrite_length=False):
     """Send actual client bytes through the in-process ASGI app, never a socket."""
     calls = []
 
     def post(request, timeout):
         response = c.post(request.full_url, content=request.data, headers=dict(request.header_items()))
         calls.append(response)
-        stream = io.BytesIO(response.content if reply is None else reply(response))
+        body = response.content if reply is None else reply(response)
+        stream = io.BytesIO(body)
         stream.status = response.status_code
-        stream.headers = response.headers
+        stream.headers = response.headers.copy()
+        if rewrite_length:
+            # A semantic subset fixture has valid framing; a transport
+            # truncation fixture deliberately retains the original length.
+            stream.headers["Content-Length"] = str(len(body))
         return stream
 
     monkeypatch.setattr(szl_lake_client.urllib.request, "build_opener",
@@ -672,7 +677,7 @@ def test_client_failed_batch_keeps_delivery_unknown_without_retry(client, monkey
     assert led.chain_head("test")["count"] == 1
 
 
-@pytest.mark.parametrize("fault", ["timeout_after_prefix", "incomplete_200"])
+@pytest.mark.parametrize("fault", ["timeout_after_prefix", "incomplete_200", "truncated_200"])
 def test_caller_reconciles_ambiguous_batch_against_reopened_store(client, monkeypatch, fault):
     c, led = client
     submitted = [make_receipt(rid, organ="test") for rid in ("first", "middle", "last")]
@@ -689,12 +694,15 @@ def test_caller_reconciles_ambiguous_batch_against_reopened_store(client, monkey
         return json.dumps({"total": 1, "accepted": 1, "duplicates": 0,
                            "results": response.json()["results"][:1]}).encode()
 
-    calls = _route_client_to_fixture(c, monkeypatch, ambiguous_reply)
+    calls = _route_client_to_fixture(c, monkeypatch, ambiguous_reply,
+                                     rewrite_length=(fault == "incomplete_200"))
     result = szl_lake_client.emit_batch(submitted, base_url="http://testserver")
     assert [r.status_code for r in calls] == ([400] if fault == "timeout_after_prefix" else [200])
     assert result["ok"] is False and result["delivery_state"] == "UNKNOWN"
     if fault == "incomplete_200":
         assert result["status"] == 200 and "does not bind" in result["reason"]
+    elif fault == "truncated_200":
+        assert result["status"] == 200 and "incomplete receipt acknowledgment" in result["reason"]
     else:
         assert "TimeoutError" in result["reason"]
 
