@@ -25,11 +25,15 @@ Apache-2.0 — SZL Holdings 2026.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import threading
 
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse, Response
+from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
 
 from szl_lake_graph import GraphProjectionUnavailable, project as project_evidence_graph, render_html as render_graph_html
 from szl_lake_sql import SqlProjectionUnavailable, render_html, summarize
@@ -42,6 +46,69 @@ from szl_lake_store import (
 )
 
 API_PREFIX = "/api/lake/v1"
+
+# Finite per-process ingress admission. These are source defaults, not a
+# capacity measurement or a substitute for proxy/tenant limits.
+MAX_INGEST_BYTES = 1024 * 1024
+MAX_INGEST_RECEIPTS = 256
+MAX_INGEST_NESTING = 64
+INGEST_BODY_TIMEOUT_SECONDS = 5.0
+_INGEST_SLOTS = threading.BoundedSemaphore(16)
+_INGEST_WORKERS: set[asyncio.Task] = set()
+_INGEST_WORKERS_LOCK = threading.Lock()
+
+
+class _IngressRejected(ValueError):
+    def __init__(self, status: int, code: str):
+        super().__init__(code)
+        self.status = status
+        self.code = code
+
+
+def _declared_length(request: Request) -> int | None:
+    values = request.headers.getlist("content-length")
+    if not values:
+        return None
+    if len(values) != 1 or not values[0].isascii() or not values[0].isdigit():
+        raise _IngressRejected(400, "invalid_content_length")
+    digits = values[0].lstrip("0") or "0"
+    if len(digits) > len(str(MAX_INGEST_BYTES)):
+        raise _IngressRejected(413, "receipt_body_too_large")
+    size = int(digits)
+    if size > MAX_INGEST_BYTES:
+        raise _IngressRejected(413, "receipt_body_too_large")
+    return size
+
+
+async def _read_ingest_body(request: Request) -> bytes:
+    declared = _declared_length(request)
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(chunk) > MAX_INGEST_BYTES - len(body):
+            raise _IngressRejected(413, "receipt_body_too_large")
+        body.extend(chunk)
+    if declared is not None and len(body) != declared:
+        raise _IngressRejected(400, "content_length_mismatch")
+    return bytes(body)
+
+
+def _validate_batch(receipts: list[dict]) -> list[dict]:
+    if not receipts:
+        raise ValueError("no receipts found in body")
+    if len(receipts) > MAX_INGEST_RECEIPTS:
+        raise _IngressRejected(413, "receipt_batch_too_large")
+    # A bounded wire body can still contain a deeply nested structure that
+    # cannot be canonicalized safely. Validate before any receipt is appended.
+    stack = [(receipt, 1) for receipt in receipts]
+    while stack:
+        value, depth = stack.pop()
+        if depth > MAX_INGEST_NESTING:
+            raise ValueError("receipt nesting exceeds limit")
+        if isinstance(value, dict):
+            stack.extend((child, depth + 1) for child in value.values())
+        elif isinstance(value, list):
+            stack.extend((child, depth + 1) for child in value)
+    return receipts
 
 app = FastAPI(
     title="SZL Unified Receipt Ledger",
@@ -90,11 +157,11 @@ def _parse_body(raw: bytes, content_type: str) -> list[dict]:
             is_ndjson = True  # fall through to line parsing
         else:
             if isinstance(parsed, dict):
-                return [parsed]
+                return _validate_batch([parsed])
             if isinstance(parsed, list):
                 if not all(isinstance(x, dict) for x in parsed):
                     raise ValueError("JSON array must contain only objects")
-                return parsed
+                return _validate_batch(parsed)
             raise ValueError("body must be a JSON object, array, or NDJSON")
 
     receipts: list[dict] = []
@@ -108,22 +175,26 @@ def _parse_body(raw: bytes, content_type: str) -> list[dict]:
             raise ValueError(f"NDJSON line {n} is not valid JSON: {e}")
         if not isinstance(obj, dict):
             raise ValueError(f"NDJSON line {n} is not a JSON object")
+        if len(receipts) >= MAX_INGEST_RECEIPTS:
+            raise _IngressRejected(413, "receipt_batch_too_large")
         receipts.append(obj)
-    if not receipts:
-        raise ValueError("no receipts found in body")
-    return receipts
+    return _validate_batch(receipts)
 
 
-@app.post(API_PREFIX + "/receipts")
-async def post_receipts(request: Request):
-    led = _ledger(request)
-    raw = await request.body()
+def _ingest(request: Request, raw: bytes):
     try:
         receipts = _parse_body(raw, request.headers.get("content-type", ""))
+    except _IngressRejected as exc:
+        return JSONResponse(status_code=exc.status, content={"error": exc.code})
+    except RecursionError:
+        return JSONResponse(status_code=400, content={"error": "receipt nesting exceeds limit"})
     except ValueError as e:
         return JSONResponse(status_code=400, content={"error": str(e)})
 
+    # Only admitted and completely parsed bodies can touch the ledger. Replay,
+    # the writer lock and fsync run in a worker thread, not the ASGI event loop.
     try:
+        led = _ledger(request)
         if len(receipts) == 1:
             result = led.append(receipts[0])
             status = 200 if result["accepted"] or result["duplicate"] else 400
@@ -134,6 +205,47 @@ async def post_receipts(request: Request):
         return _unavailable(e)
     except ValueError as e:
         return JSONResponse(status_code=400, content={"error": str(e)})
+
+
+@app.post(API_PREFIX + "/receipts")
+async def post_receipts(request: Request):
+    slot = _INGEST_SLOTS
+    if not slot.acquire(blocking=False):
+        return JSONResponse(status_code=503, content={"error": "ingest_busy"},
+                            headers={"Retry-After": "1"})
+    handed_off = False
+    try:
+        try:
+            raw = await asyncio.wait_for(
+                _read_ingest_body(request), timeout=INGEST_BODY_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            return JSONResponse(status_code=408, content={"error": "receipt_body_timeout"})
+        except ClientDisconnect:
+            return JSONResponse(status_code=400, content={"error": "receipt_body_disconnected"})
+        except _IngressRejected as exc:
+            return JSONResponse(status_code=exc.status, content={"error": exc.code})
+        # Keep the admission slot until actual worker completion, even if
+        # the requester cancels while fsync is running. A lost response does
+        # not undo a durable append; the existing receipt idempotency applies.
+        task = asyncio.create_task(run_in_threadpool(_ingest, request, raw))
+        with _INGEST_WORKERS_LOCK:
+            _INGEST_WORKERS.add(task)
+
+        def finished(worker: asyncio.Task) -> None:
+            with _INGEST_WORKERS_LOCK:
+                _INGEST_WORKERS.discard(worker)
+            try:
+                if not worker.cancelled():
+                    worker.exception()  # observe exceptions after caller cancellation
+            finally:
+                slot.release()
+
+        task.add_done_callback(finished)
+        handed_off = True
+        return await asyncio.shield(task)
+    finally:
+        if not handed_off:
+            slot.release()
 
 
 @app.get(API_PREFIX + "/receipts")

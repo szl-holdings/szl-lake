@@ -209,6 +209,26 @@ in-memory SQL engine does not make the HTTP server a multi-tenant query service.
 If future throughput needs a persistent analytical index, establish migration,
 checkpoint binding, replay, and rollback evidence before switching the owner.
 
+The HTTP ingress admits at most 16 in-flight requests per process, with
+a 1 MiB maximum streamed request body, a five-second body-read deadline,
+a maximum 256 receipts per batch, and a maximum nesting depth of 64.
+Oversized requests receive 413, incomplete timed-out bodies 408,
+malformed framing or JSON 400, and saturated admission 503 with
+`Retry-After`. All wire limits are checked before the ledger is opened or
+appended. Synchronous replay, lock acquisition and fsync occur off the ASGI
+event loop; a disconnected/cancelled caller does not release its admission
+slot until the started worker finishes. The original per-receipt, non-atomic
+batch behavior and receipt identity deduplication are unchanged. A lost
+response is not proof of a failed append: reconcile before retrying.
+
+These are source defaults, not a measured throughput claim. The process
+cap is not a distributed or tenant quota; public production still requires
+authenticated ingress, deployment/proxy body and connection limits, capacity
+and failure-injection tests, and independent readback. See the
+[Starlette streaming request contract](https://www.starlette.io/requests/),
+[thread pool guidance](https://www.starlette.io/threadpool/), and
+[Google SRE launch and overload discipline](https://sre.google/sre-book/reliable-product-launches/).
+
 JSON object keys must be unique at every nesting level, including escaped
 spellings of the same key. Ambiguous JSON objects, arrays, and NDJSON requests
 are rejected with HTTP 400 before any receipt from that request is appended.
