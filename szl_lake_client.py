@@ -298,10 +298,15 @@ def _valid_ack(payload, receipts):
             if index > previous_index and head == previous_head:
                 return False
         positions[organ] = (index, head)
-        identity = (organ, row["receipt_id"])
-        if identity in identities and (row["accepted"] or identities[identity] != row["receipt_body_hash"]):
+        seen = identities.setdefault(organ, {})
+        identity = row["receipt_id"]
+        if identity in seen and (row["accepted"] or seen[identity] != row["receipt_body_hash"]):
             return False
-        identities[identity] = row["receipt_body_hash"]
+        seen[identity] = row["receipt_body_hash"]
+        # Even pre-existing duplicates consume a slot in this organ's ledger.
+        # Check every prefix before a later append can hide an impossible count.
+        if len(seen) > index:
+            return False
     return (payload["accepted"] == sum(row["accepted"] for row in rows)
             and payload["duplicates"] == sum(row["duplicate"] for row in rows))
 

@@ -164,6 +164,28 @@ class AcknowledgmentTests(unittest.TestCase):
                 self.assertFalse(result["ok"])
                 self.assertEqual(result["delivery_state"], "UNKNOWN")
 
+    def test_distinct_receipts_fit_the_observed_organ_count_at_each_step(self):
+        second = {**RECEIPT, "id": "fixture-2"}
+        other = {**RECEIPT, "organ": "other"}
+        third = {**RECEIPT, "id": "fixture-3"}
+        # A later append cannot make an impossible earlier prefix valid.
+        for index, expected in ((1, False), (2, True)):
+            with self.subTest(index=index):
+                rows = [
+                    {**acknowledgment(), "chain_index": index, "ledger_offset": index},
+                    acknowledgment(other),
+                    {**acknowledgment(second, duplicate=True),
+                     "chain_index": index, "ledger_offset": index},
+                    {**acknowledgment(third), "chain_index": 3,
+                     "ledger_offset": 3, "chain_head": "d" * 64},
+                ]
+                result = self.emit(
+                    {"accepted": 3, "duplicates": 1, "total": 4, "results": rows},
+                    receipts=[RECEIPT, other, second, third])
+                self.assertIs(result["ok"], expected)
+                self.assertEqual(result["delivery_state"],
+                                 "SINK_ACKNOWLEDGED" if expected else "UNKNOWN")
+
     def test_batch_rejects_impossible_per_organ_sequence(self):
         second = {**RECEIPT, "id": "fixture-2"}
         prev = {**acknowledgment(), "chain_index": 5, "ledger_offset": 5}
