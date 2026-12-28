@@ -84,6 +84,25 @@ class AcknowledgmentTests(unittest.TestCase):
     def test_conflicting_acceptance_flags_are_refused(self):
         self.assertIs(self.emit({**acknowledgment(), "duplicate": True})["ok"], False)
 
+    def test_contradictory_envelopes_stay_unknown(self):
+        rows = [acknowledgment(), acknowledgment(duplicate=True)]
+        batch = {"accepted": 1, "duplicates": 1, "total": 2, "results": rows}
+        self.assertIs(self.emit(batch, [RECEIPT, RECEIPT])["ok"], True)
+        for field, value in (("state", "UNKNOWN"), ("state", "REJECTED"),
+                             ("state", None), ("duplicate", True),
+                             ("write_attempted", False)):
+            with self.subTest(field=field, value=value):
+                reply = self.emit({**batch, field: value}, [RECEIPT, RECEIPT])
+                self.assertIs(reply["ok"], False)
+                self.assertEqual(reply["delivery_state"], "UNKNOWN")
+        for invalid in (False, 1, None):
+            with self.subTest(write_attempted=invalid):
+                reply = self.emit({**acknowledgment(), "write_attempted": invalid})
+                self.assertIs(reply["ok"], False)
+                self.assertEqual(reply["delivery_state"], "UNKNOWN")
+        self.assertTrue(self.emit({**acknowledgment(duplicate=True), "write_attempted": False})["ok"])
+        self.assertTrue(self.emit({**acknowledgment(), "write_attempted": True})["ok"])
+
     def test_partial_batch_is_not_success(self):
         payload = {"accepted": 1, "duplicates": 0, "total": 1, "results": [acknowledgment()]}
         self.assertIs(self.emit(payload, receipts=[RECEIPT, RECEIPT])["ok"], False)

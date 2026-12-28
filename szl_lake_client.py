@@ -236,6 +236,10 @@ def _acknowledges(row, receipt):
         return False
     if "state" in row and row["state"] != ("LOCAL_ACKNOWLEDGED" if accepted else "LOCAL_DUPLICATE"):
         return False
+    if "write_attempted" in row:
+        attempted = row["write_attempted"]
+        if type(attempted) is not bool or (accepted and not attempted):
+            return False
     body_hash = _body_hash(receipt)
     identity = next((receipt[key] for key in ("id", "hash", "receipt_id")
                      if isinstance(receipt.get(key), str) and receipt[key]), body_hash)
@@ -263,6 +267,10 @@ def _valid_ack(payload, receipts):
     # The native server returns the single-receipt envelope even for one NDJSON row.
     if len(receipts) == 1 and "results" not in payload:
         return _acknowledges(payload, receipts[0])
+    # A native batch reports aggregate counts and per-row outcomes. A
+    # single-record status on the envelope cannot override those rows.
+    if any(key in payload for key in ("state", "duplicate", "write_attempted")):
+        return False
     for key in ("accepted", "duplicates", "total"):
         if type(payload.get(key)) is not int or payload[key] < 0:
             return False
